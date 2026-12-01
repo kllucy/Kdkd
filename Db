@@ -1,0 +1,336 @@
+
+#pragma once
+
+#include <string>
+
+bool openDB();
+bool createTable();
+bool checkAuth(
+    const std::string& username,
+    const std::string& password,
+    std::string& response
+);
+void closeDB();
+
+
+
+
+
+#define WIN32_LEAN_AND_MEAN
+
+#include "DataBase.h"
+#include "SQLite/sqlite3.h"
+
+#include <windows.h>
+#include <bcrypt.h>
+
+#include <array>
+#include <iomanip>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#pragma comment(lib, "bcrypt.lib")
+
+namespace {
+    sqlite3* db = nullptr;
+    std::mutex dbMutex;
+
+    constexpr ULONG SALT_SIZE = 16;
+    constexpr ULONG HASH_SIZE = 32;
+    constexpr ULONGLONG ITERATIONS = 600000;
+
+    std::string toHex(const unsigned char* data, size_t size) {
+        std::ostringstream result;
+        result << std::hex << std::setfill('0');
+
+        for (size_t i = 0; i < size; ++i) {
+            result << std::setw(2)
+                   << static_cast<int>(data[i]);
+        }
+
+        return result.str();
+    }
+
+    bool fromHex(
+        const std::string& hex,
+        unsigned char* output,
+        size_t outputSize
+    ) {
+        if (hex.size() != outputSize * 2)
+            return false;
+
+        for (size_t i = 0; i < outputSize; ++i) {
+            try {
+                output[i] = static_cast<unsigned char>(
+                    std::stoul(hex.substr(i * 2, 2), nullptr, 16)
+                );
+            }
+            catch (...) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    bool generateSalt(std::array<unsigned char, SALT_SIZE>& salt) {
+        NTSTATUS status = BCryptGenRandom(
+            nullptr,
+            salt.data(),
+            static_cast<ULONG>(salt.size()),
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG
+        );
+
+        return BCRYPT_SUCCESS(status);
+    }
+
+    bool generateHash(
+        const std::string& password,
+        const unsigned char* salt,
+        std::array<unsigned char, HASH_SIZE>& hash
+    ) {
+        BCRYPT_ALG_HANDLE algorithm = nullptr;
+
+        NTSTATUS status = BCryptOpenAlgorithmProvider(
+            &algorithm,
+            BCRYPT_SHA256_ALGORITHM,
+            nullptr,
+            BCRYPT_ALG_HANDLE_HMAC_FLAG
+        );
+
+        if (!BCRYPT_SUCCESS(status))
+            return false;
+
+        status = BCryptDeriveKeyPBKDF2(
+            algorithm,
+            reinterpret_cast<PUCHAR>(
+                const_cast<char*>(password.data())
+            ),
+            static_cast<ULONG>(password.size()),
+            const_cast<PUCHAR>(salt),
+            SALT_SIZE,
+            ITERATIONS,
+            hash.data(),
+            HASH_SIZE,
+            0
+        );
+
+        BCryptCloseAlgorithmProvider(algorithm, 0);
+
+        return BCRYPT_SUCCESS(status);
+    }
+}
+
+bool openDB() {
+    std::lock_guard<std::mutex> lock(dbMutex);
+
+    int result = sqlite3_open("users.db", &db);
+
+    if (result != SQLITE_OK) {
+        if (db) {
+            sqlite3_close(db);
+            db = nullptr;
+        }
+
+        return false;
+    }
+
+    return true;
+}
+
+bool createTable() {
+    std::lock_guard<std::mutex> lock(dbMutex);
+
+    if (!db)
+        return false;
+
+    const char* sql =
+        "CREATE TABLE IF NOT EXISTS USERS ("
+        "ID INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "LOGIN TEXT UNIQUE NOT NULL,"
+        "SALT TEXT NOT NULL,"
+        "HASH TEXT NOT NULL"
+        ");";
+
+    char* errorMessage = nullptr;
+
+    int result = sqlite3_exec(
+        db,
+        sql,
+        nullptr,
+        nullptr,
+        &errorMessage
+    );
+
+    if (errorMessage)
+        sqlite3_free(errorMessage);
+
+    return result == SQLITE_OK;
+}
+
+bool checkAuth(
+    const std::string& username,
+    const std::string& password,
+    std::string& response
+) {
+    std::lock_guard<std::mutex> lock(dbMutex);
+
+    if (!db) {
+        response = "ERROR|Database is not open";
+        return false;
+    }
+
+    if (username.empty() || password.empty()) {
+        response = "ERROR|Login and password cannot be empty";
+        return false;
+    }
+
+    sqlite3_stmt* statement = nullptr;
+
+    const char* selectSQL =
+        "SELECT SALT, HASH FROM USERS WHERE LOGIN = ?;";
+
+    if (sqlite3_prepare_v2(
+        db,
+        selectSQL,
+        -1,
+        &statement,
+        nullptr
+    ) != SQLITE_OK) {
+        response = "ERROR|Database query failed";
+        return false;
+    }
+
+    sqlite3_bind_text(
+        statement,
+        1,
+        username.c_str(),
+        -1,
+        SQLITE_TRANSIENT
+    );
+
+    int result = sqlite3_step(statement);
+
+    if (result == SQLITE_ROW) {
+        const unsigned char* saltText =
+            sqlite3_column_text(statement, 0);
+
+        const unsigned char* hashText =
+            sqlite3_column_text(statement, 1);
+
+        std::string storedSalt =
+            saltText ? reinterpret_cast<const char*>(saltText) : "";
+
+        std::string storedHash =
+            hashText ? reinterpret_cast<const char*>(hashText) : "";
+
+        sqlite3_finalize(statement);
+
+        std::array<unsigned char, SALT_SIZE> salt{};
+        std::array<unsigned char, HASH_SIZE> storedHashBytes{};
+        std::array<unsigned char, HASH_SIZE> enteredHash{};
+
+        if (!fromHex(storedSalt, salt.data(), salt.size()) ||
+            !fromHex(storedHash, storedHashBytes.data(),
+                storedHashBytes.size())) {
+            response = "ERROR|Invalid password data";
+            return false;
+        }
+
+        if (!generateHash(password, salt.data(), enteredHash)) {
+            response = "ERROR|Password verification failed";
+            return false;
+        }
+
+        bool passwordCorrect = true;
+
+        for (size_t i = 0; i < HASH_SIZE; ++i) {
+            if (enteredHash[i] != storedHashBytes[i])
+                passwordCorrect = false;
+        }
+
+        if (passwordCorrect) {
+            response = "OK|Welcome to chat!";
+            return true;
+        }
+
+        response = "ERROR|Incorrect password";
+        return false;
+    }
+
+    sqlite3_finalize(statement);
+
+    if (result != SQLITE_DONE) {
+        response = "ERROR|Database query failed";
+        return false;
+    }
+
+    // Пользователь не найден — создаём новую учётную запись.
+
+    std::array<unsigned char, SALT_SIZE> salt{};
+    std::array<unsigned char, HASH_SIZE> hash{};
+
+    if (!generateSalt(salt)) {
+        response = "ERROR|Salt generation failed";
+        return false;
+    }
+
+    if (!generateHash(password, salt.data(), hash)) {
+        response = "ERROR|Password hashing failed";
+        return false;
+    }
+
+    std::string saltHex = toHex(salt.data(), salt.size());
+    std::string hashHex = toHex(hash.data(), hash.size());
+
+    const char* insertSQL =
+        "INSERT INTO USERS (LOGIN, SALT, HASH) "
+        "VALUES (?, ?, ?);";
+
+    if (sqlite3_prepare_v2(
+        db,
+        insertSQL,
+        -1,
+        &statement,
+        nullptr
+    ) != SQLITE_OK) {
+        response = "ERROR|Registration failed";
+        return false;
+    }
+
+    sqlite3_bind_text(
+        statement, 1, username.c_str(), -1, SQLITE_TRANSIENT
+    );
+
+    sqlite3_bind_text(
+        statement, 2, saltHex.c_str(), -1, SQLITE_TRANSIENT
+    );
+
+    sqlite3_bind_text(
+        statement, 3, hashHex.c_str(), -1, SQLITE_TRANSIENT
+    );
+
+    result = sqlite3_step(statement);
+    sqlite3_finalize(statement);
+
+    if (result != SQLITE_DONE) {
+        response = "ERROR|Registration failed";
+        return false;
+    }
+
+    response = "OK|Account created. Welcome to chat!";
+    return true;
+}
+
+void closeDB() {
+    std::lock_guard<std::mutex> lock(dbMutex);
+
+    if (db) {
+        sqlite3_close(db);
+        db = nullptr;
+    }
+}
+
+
