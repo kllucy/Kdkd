@@ -1,0 +1,212 @@
+using System;
+using System.Data;
+using Microsoft.Data.Sqlite;
+
+class Program
+{
+    static void Main()
+    {
+        string connectionString = "Data Source=store.db";
+
+        // ============================================
+        // 1. Подготовка базы данных
+        // ============================================
+        using (var connection = new SqliteConnection(connectionString))
+        {
+            connection.Open();
+
+            // Создаём таблицы (если их ещё нет)
+            var createCmd = connection.CreateCommand();
+            createCmd.CommandText = @"
+                CREATE TABLE IF NOT EXISTS Categories (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    Name TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS Products (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    Title TEXT NOT NULL,
+                    Price DECIMAL(10,2) NOT NULL,
+                    CategoryId INTEGER NOT NULL,
+                    FOREIGN KEY (CategoryId) REFERENCES Categories(Id)
+                );
+            ";
+            createCmd.ExecuteNonQuery();
+
+            // Очищаем таблицы для чистого запуска
+            createCmd.CommandText = "DELETE FROM Products; DELETE FROM Categories;";
+            createCmd.ExecuteNonQuery();
+
+            // Заполняем Categories
+            createCmd.CommandText = @"
+                INSERT INTO Categories (Name) VALUES ('Электроника');
+                INSERT INTO Categories (Name) VALUES ('Одежда');
+                INSERT INTO Categories (Name) VALUES ('Книги');
+            ";
+            createCmd.ExecuteNonQuery();
+
+            // Заполняем Products
+            createCmd.CommandText = @"
+                INSERT INTO Products (Title, Price, CategoryId) VALUES 
+                    ('Смартфон', 25000, 1),
+                    ('Ноутбук', 75000, 1),
+                    ('Футболка', 1200, 2),
+                    ('Джинсы', 3500, 2),
+                    ('C# для начинающих', 890, 3);
+            ";
+            createCmd.ExecuteNonQuery();
+        }
+
+        // ============================================
+        // 2. Загрузка данных в DataSet
+        // ============================================
+        var dataSet = new DataSet("StoreDB");
+
+        using (var connection = new SqliteConnection(connectionString))
+        {
+            connection.Open();
+
+            // Адаптер для Categories
+            var categoriesAdapter = new SqliteDataAdapter("SELECT * FROM Categories", connection);
+            categoriesAdapter.Fill(dataSet, "Categories");
+
+            // Адаптер для Products
+            var productsAdapter = new SqliteDataAdapter("SELECT * FROM Products", connection);
+            productsAdapter.Fill(dataSet, "Products");
+
+            // Устанавливаем отношение
+            dataSet.Relations.Add(
+                "FK_Products_Categories",
+                dataSet.Tables["Categories"].Columns["Id"],
+                dataSet.Tables["Products"].Columns["CategoryId"]
+            );
+
+            // ============================================
+            // 3. Работа с данными ТОЛЬКО в памяти
+            // ============================================
+            DataTable products = dataSet.Tables["Products"];
+
+            Console.WriteLine("=== Исходные данные в памяти ===");
+            PrintTable(products);
+
+            // 3.1 Добавление новой строки
+            DataRow newRow = products.NewRow();
+            newRow["Title"] = "Наушники";
+            newRow["Price"] = 4500m;
+            newRow["CategoryId"] = 1; // Электроника
+            products.Rows.Add(newRow);
+
+            Console.WriteLine("\nПосле добавления (RowState новой строки = Added):");
+            Console.WriteLine($"Новая строка RowState = {newRow.RowState}");
+
+            // 3.2 Редактирование существующей строки
+            DataRow editRow = products.Rows.Find(1); // Ищем по Id = 1 (Смартфон)
+            // Если PrimaryKey не установлен, используем Select:
+            // DataRow[] found = products.Select("Id = 1");
+            // DataRow editRow = found[0];
+
+            // Устанавливаем PrimaryKey, чтобы работал Find
+            products.PrimaryKey = new[] { products.Columns["Id"] };
+
+            editRow = products.Rows.Find(1);
+            if (editRow != null)
+            {
+                editRow["Price"] = 22990m; // изменили цену
+                Console.WriteLine($"После изменения цены: RowState = {editRow.RowState}"); // Modified
+            }
+
+            // 3.3 Удаление (пометка на удаление)
+            DataRow deleteRow = products.Rows.Find(3); // Футболка
+            if (deleteRow != null)
+            {
+                deleteRow.Delete(); // ВАЖНО: именно Delete(), а не Rows.Remove()
+                Console.WriteLine($"После Delete(): RowState = {deleteRow.RowState}"); // Deleted
+            }
+
+            // 3.4 Фильтрация через DataView
+            DataView expensiveView = new DataView(products);
+            expensiveView.RowFilter = "Price > 1000";
+            expensiveView.RowStateFilter = DataViewRowState.CurrentRows; // только актуальные строки
+
+            Console.WriteLine("\n=== Товары дороже 1000 руб. (DataView) ===");
+            foreach (DataRowView rowView in expensiveView)
+            {
+                Console.WriteLine($"{rowView["Title"]} - {rowView["Price"]} руб.");
+            }
+
+            // 3.5 Вычисление общей стоимости через Compute
+            // Compute игнорирует удалённые строки
+            object total = products.Compute("SUM(Price)", "");
+            Console.WriteLine($"\nОбщая стоимость оставшихся товаров: {total} руб.");
+
+            // ============================================
+            // 4. Синхронизация с базой данных
+            // ============================================
+
+            // Автоматическая генерация команд через CommandBuilder
+            var builder = new SqliteCommandBuilder(productsAdapter);
+
+            // Можно посмотреть, какие команды сгенерировались:
+            // Console.WriteLine(builder.GetInsertCommand().CommandText);
+            // Console.WriteLine(builder.GetUpdateCommand().CommandText);
+            // Console.WriteLine(builder.GetDeleteCommand().CommandText);
+
+            // Отправляем ВСЕ изменения одним пакетом
+            int rowsAffected = productsAdapter.Update(dataSet, "Products");
+            Console.WriteLine($"\nadapter.Update() затронул строк: {rowsAffected}");
+
+            // После Update() все RowState должны стать Unchanged
+            Console.WriteLine("\n=== RowState после Update() ===");
+            foreach (DataRow row in products.Rows)
+            {
+                // Удалённые строки уже исчезли из коллекции Rows
+                Console.WriteLine($"{row["Title"]} → {row.RowState}");
+            }
+        }
+
+        // ============================================
+        // 5. Проверка через SQL, что данные реально в БД
+        // ============================================
+        Console.WriteLine("\n=== Проверка содержимого БД через SQL ===");
+        using (var connection = new SqliteConnection(connectionString))
+        {
+            connection.Open();
+            var checkCmd = connection.CreateCommand();
+            checkCmd.CommandText = "SELECT Id, Title, Price, CategoryId FROM Products ORDER BY Id";
+            using (var reader = checkCmd.ExecuteReader())
+            {
+                while (reader.Read())
+                {
+                    Console.WriteLine($"{reader.GetInt32(0)} | {reader.GetString(1)} | {reader.GetDecimal(2)} | {reader.GetInt32(3)}");
+                }
+            }
+        }
+
+        // ============================================
+        // Дополнительно: проверка ForeignKeyConstraint
+        // ============================================
+        Console.WriteLine("\n=== Проверка ForeignKeyConstraint ===");
+        try
+        {
+            DataRow badRow = dataSet.Tables["Products"].NewRow();
+            badRow["Title"] = "Товар с несуществующей категорией";
+            badRow["Price"] = 100m;
+            badRow["CategoryId"] = 999; // такой CategoryId нет
+            dataSet.Tables["Products"].Rows.Add(badRow); // ← здесь должно вылететь исключение
+        }
+        catch (ConstraintException ex)
+        {
+            Console.WriteLine("Ограничение сработало ДО отправки в БД:");
+            Console.WriteLine(ex.Message);
+        }
+    }
+
+    static void PrintTable(DataTable table)
+    {
+        foreach (DataRow row in table.Rows)
+        {
+            if (row.RowState == DataRowState.Deleted) continue;
+            Console.WriteLine($"{row["Id"]} | {row["Title"]} | {row["Price"]} | CategoryId={row["CategoryId"]} | State={row.RowState}");
+        }
+    }
+}
